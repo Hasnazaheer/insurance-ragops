@@ -1,0 +1,23 @@
+rule_files: [../monitoring/prometheus/alerts.yml]
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - { series: 'up{job="api",instance="a"}', values: '1x20' }
+      - { series: 'up{job="retrieval",instance="r"}', values: '0x20' }
+      - { series: 'up{job="generation",instance="g"}', values: '1x20' }
+      - { series: 'up{job="embedding-query",instance="e"}', values: '1x20' }
+      - { series: 'up{job="ingestion-worker",instance="w"}', values: '1x20' }
+      - { series: 'rag_queries_total{outcome="error"}', values: '0+5x20' }
+      - { series: 'rag_queries_total{outcome="answered"}', values: '0+10x20' }
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ServiceUnavailable
+        exp_alerts:
+          - exp_labels: { severity: critical, job: retrieval }
+            exp_annotations: { summary: "No healthy replica of retrieval" }
+      - eval_time: 4m
+        alertname: HighErrorRate
+        exp_alerts:
+          - exp_labels: { severity: critical }
+            exp_annotations: { summary: "More than 5% of queries are failing or rejected" }

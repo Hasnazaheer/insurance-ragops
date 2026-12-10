@@ -1,0 +1,31 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+rule_files: ["alerts.yml"]
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # dns_sd discovers every replica of a scaled service.
+  - job_name: api
+    dns_sd_configs: [{ names: [api], type: A, port: 8000 }]
+  - job_name: retrieval
+    dns_sd_configs: [{ names: [retrieval], type: A, port: 8000 }]
+  - job_name: generation
+    dns_sd_configs: [{ names: [generation], type: A, port: 8000 }]
+  - job_name: embedding-query
+    dns_sd_configs: [{ names: [embedding-query], type: A, port: 8000 }]
+  - job_name: embedding-ingest
+    dns_sd_configs: [{ names: [embedding-ingest], type: A, port: 8000 }]
+  - job_name: ingestion-api
+    dns_sd_configs: [{ names: [ingestion-api], type: A, port: 8000 }]
+  - job_name: ingestion-worker
+    dns_sd_configs: [{ names: [ingestion-worker], type: A, port: 9100 }]
+  - job_name: qdrant
+    static_configs: [{ targets: ["qdrant1:6333", "qdrant2:6333", "qdrant3:6333"] }]
+  - job_name: cadvisor
+    static_configs: [{ targets: ["cadvisor:8080"] }]

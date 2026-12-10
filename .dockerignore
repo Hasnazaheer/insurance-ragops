@@ -1,0 +1,11 @@
+.git
+.env
+**/__pycache__
+**/*.pyc
+.venv
+.runtime
+data/inbox
+evaluation/results
+loadtest/results
+reliability/results
+docs

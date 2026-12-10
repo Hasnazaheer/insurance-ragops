@@ -1,0 +1,45 @@
+groups:
+  - name: rag
+    rules:
+      - alert: HighQueryLatency
+        expr: histogram_quantile(0.95, sum by (le) (rate(rag_e2e_duration_seconds_bucket[5m]))) > 5
+        for: 2m
+        labels: { severity: warning }
+        annotations: { summary: "p95 end-to-end latency above 5 s" }
+
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(rag_queries_total{outcome=~"error|rejected"}[5m]))
+            / clamp_min(sum(rate(rag_queries_total[5m])), 0.001) > 0.05
+          and sum(rate(rag_queries_total[5m])) > 0.05
+        for: 2m
+        labels: { severity: critical }
+        annotations: { summary: "More than 5% of queries are failing or rejected" }
+
+      - alert: ServiceInstanceDown
+        expr: up == 0
+        for: 1m
+        labels: { severity: warning }
+        annotations: { summary: "{{ $labels.job }} instance {{ $labels.instance }} is not responding" }
+
+      # With DNS discovery a stopped service has no targets at all, so `up == 0` cannot fire for it.
+      - alert: ServiceUnavailable
+        expr: |
+          label_replace(absent(up{job="api"} == 1), "job", "api", "", "")
+          or label_replace(absent(up{job="retrieval"} == 1), "job", "retrieval", "", "")
+          or label_replace(absent(up{job="generation"} == 1), "job", "generation", "", "")
+          or label_replace(absent(up{job="embedding-query"} == 1), "job", "embedding-query", "", "")
+          or label_replace(absent(up{job="ingestion-worker"} == 1), "job", "ingestion-worker", "", "")
+        for: 1m
+        labels: { severity: critical }
+        annotations: { summary: "No healthy replica of {{ $labels.job }}" }
+
+      - alert: LLMApiFailing
+        expr: sum(increase(llm_requests_total{outcome="exhausted"}[5m])) > 3
+        labels: { severity: critical }
+        annotations: { summary: "LLM calls are failing after all retries" }
+
+      - alert: IngestionFailures
+        expr: increase(ingestion_documents_total{status=~"failed|invalid"}[10m]) > 0
+        labels: { severity: warning }
+        annotations: { summary: "A document could not be ingested" }

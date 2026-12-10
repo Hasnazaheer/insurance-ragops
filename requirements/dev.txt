@@ -1,0 +1,7 @@
+-r ingestion.txt
+-r embedding.txt
+fakeredis==2.41.0
+pytest==8.3.4
+locust==2.48.0
+matplotlib==3.10.8
+psutil==7.2.2

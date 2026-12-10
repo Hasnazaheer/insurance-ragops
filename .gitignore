@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.runtime/
+data/inbox/
+evaluation/results/judge_cache/
+evaluation/results/ocr_cache/

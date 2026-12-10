@@ -1,0 +1,209 @@
+name: insurance-ragops
+
+include:
+  - docker-compose.monitoring.yml
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+x-health: &health
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+  interval: 10s
+  timeout: 5s
+  retries: 6
+  start_period: 20s
+
+x-app: &app
+  build: { context: ., dockerfile: docker/service.Dockerfile }
+  restart: unless-stopped
+  healthcheck: *health
+  logging: *logging
+
+x-embedding: &embedding
+  build: { context: ., dockerfile: docker/embedding.Dockerfile }
+  restart: unless-stopped
+  healthcheck: { <<: *health, start_period: 90s }
+  logging: *logging
+
+x-ingestion: &ingestion
+  build: { context: ., dockerfile: docker/ingestion.Dockerfile }
+  restart: unless-stopped
+  logging: *logging
+
+x-qdrant: &qdrant
+  image: qdrant/qdrant:${QDRANT_VERSION:-v1.20.3}
+  restart: unless-stopped
+  environment:
+    QDRANT__CLUSTER__ENABLED: "true"
+    QDRANT__TELEMETRY_DISABLED: "true"
+  healthcheck:
+    test: ["CMD", "bash", "-c", ":> /dev/tcp/127.0.0.1/6333"]
+    interval: 5s
+    retries: 20
+  logging: *logging
+
+services:
+  lb:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    ports: ["${API_PORT:-8080}:80"]
+    volumes: ["./nginx/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/health"]
+      interval: 10s
+      retries: 6
+    depends_on: [api, retrieval, generation, embedding-query, embedding-ingest, ingestion-api]
+    logging: *logging
+
+  # ----------------------------------------------------------------- online path
+  api:
+    <<: *app
+    command: ["uvicorn", "rag.gateway:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      RETRIEVAL_URL: http://lb:8002
+      GENERATION_URL: http://lb:8003
+      MAX_INFLIGHT: ${MAX_INFLIGHT:-50}
+    deploy:
+      replicas: ${API_REPLICAS:-1}
+      resources: { limits: { cpus: "1.0", memory: 384M } }
+
+  retrieval:
+    <<: *app
+    command: ["uvicorn", "rag.retrieval_service:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      EMBEDDING_URL: http://lb:8001
+      QDRANT_URL: http://lb:6333
+      REDIS_URL: redis://redis:6379/0
+      CACHE_ENABLED: ${CACHE_ENABLED:-true}
+      TOP_K: ${TOP_K:-5}
+      HYBRID: ${HYBRID:-true}
+      RERANK: ${RERANK:-false}
+      MIN_DENSE_SCORE: ${MIN_DENSE_SCORE:-0.77}
+    deploy:
+      replicas: ${RETRIEVAL_REPLICAS:-1}
+      resources: { limits: { cpus: "1.0", memory: 384M } }
+
+  generation:
+    <<: *app
+    command: ["uvicorn", "rag.generation_service:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.groq.com/openai/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-openai/gpt-oss-20b}
+      LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-}
+      LLM_PRICE_INPUT_PER_1M: ${LLM_PRICE_INPUT_PER_1M:-0.17}
+      LLM_PRICE_OUTPUT_PER_1M: ${LLM_PRICE_OUTPUT_PER_1M:-0.36}
+    deploy:
+      replicas: ${GENERATION_REPLICAS:-1}
+      resources: { limits: { cpus: "1.0", memory: 384M } }
+
+  embedding-query:
+    <<: *embedding
+    environment: { SERVICE_NAME: embedding-query, MODEL_THREADS: "2" }
+    deploy:
+      replicas: ${EMBEDDING_REPLICAS:-1}
+      resources: { limits: { cpus: "2.0", memory: 900M } }
+
+  # ---------------------------------------------------------------- offline path
+  # A separate model server for indexing, so bulk ingestion cannot starve user queries.
+  embedding-ingest:
+    <<: *embedding
+    environment: { SERVICE_NAME: embedding-ingest, MODEL_THREADS: "2" }
+    deploy:
+      resources: { limits: { cpus: "2.0", memory: 900M } }
+
+  ingestion-api:
+    <<: *ingestion
+    command: ["uvicorn", "rag.ingestion_api:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck: *health
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://lb:6333
+      SEED_DIR: /app/data/documents
+      INBOX_DIR: /inbox
+      QDRANT_STORAGE_ROOT: /qdrant-storage
+    volumes:
+      - inbox:/inbox
+      - qdrant1:/qdrant-storage/qdrant1:ro
+      - qdrant2:/qdrant-storage/qdrant2:ro
+      - qdrant3:/qdrant-storage/qdrant3:ro
+    depends_on:
+      redis: { condition: service_healthy }
+
+  ingestion-worker:
+    <<: *ingestion
+    command: ["python", "-m", "rag.ingestion_worker"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://lb:6333
+      EMBEDDING_URL: http://lb:8011
+      QDRANT_MIN_PEERS: "3"
+      CHUNK_SIZE: ${CHUNK_SIZE:-256}
+      CHUNK_OVERLAP: ${CHUNK_OVERLAP:-0.2}
+      OCR_THREADS: "2"
+    volumes: ["inbox:/inbox"]
+    depends_on:
+      redis: { condition: service_healthy }
+      qdrant1: { condition: service_healthy }
+      qdrant2: { condition: service_healthy }
+      qdrant3: { condition: service_healthy }
+    deploy:
+      replicas: ${WORKER_REPLICAS:-2}
+      resources: { limits: { cpus: "2.0", memory: 900M } }
+
+  # ----------------------------------------------------------------------- state
+  qdrant1:
+    <<: *qdrant
+    command: ["./qdrant", "--uri", "http://qdrant1:6335"]
+    ports: ["127.0.0.1:6333:6333"]
+    volumes: ["qdrant1:/qdrant/storage"]
+
+  qdrant2:
+    <<: *qdrant
+    command: ["./qdrant", "--bootstrap", "http://qdrant1:6335", "--uri", "http://qdrant2:6335"]
+    volumes: ["qdrant2:/qdrant/storage"]
+    depends_on:
+      qdrant1: { condition: service_healthy }
+
+  qdrant3:
+    <<: *qdrant
+    command: ["./qdrant", "--bootstrap", "http://qdrant1:6335", "--uri", "http://qdrant3:6335"]
+    volumes: ["qdrant3:/qdrant/storage"]
+    depends_on:
+      qdrant1: { condition: service_healthy }
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
+    volumes: ["redis:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+    logging: *logging
+
+  # ------------------------------------------------- testing and evaluation aids
+  mock-llm:
+    <<: *app
+    command: ["uvicorn", "rag.mock_llm:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment: { MOCK_LATENCY_MS: "${MOCK_LATENCY_MS:-800}" }
+
+  evaluation:
+    profiles: ["eval"]
+    build: { context: ., dockerfile: docker/evaluation.Dockerfile }
+    environment:
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.groq.com/openai/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-openai/gpt-oss-20b}
+      JUDGE_MODEL: ${JUDGE_MODEL:-}
+    volumes: ["./evaluation/results:/app/evaluation/results"]
+    command: ["python", "-m", "evaluation.run_eval", "--api", "http://lb:80", "--workers", "4"]
+
+volumes:
+  qdrant1:
+  qdrant2:
+  qdrant3:
+  redis:
+  inbox:
